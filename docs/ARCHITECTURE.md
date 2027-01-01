@@ -1,9 +1,84 @@
 # ARTEX architecture (code-level companion)
 
 The README's [Architecture](https://github.com/BaaRai/ARTEX#architecture) section has the
-component diagram and the 10,000-foot view. This document records the code-level map,
-the execution flow and the trust boundaries that are easy to miss when reading the
-packages in isolation.
+logical component diagram and the 10,000-foot view. This document starts with the deployed
+containers, then records the code-level map, the execution flow and the trust boundaries
+that are easy to miss when reading the packages in isolation.
+
+## Deployment at a glance
+
+ARTEX is one Go server, the **panel**, that serves the web UI and runs LLM agents, plus a
+small **runner** that starts disposable containers for whatever the agents execute. The
+diagram shows the default Docker Compose deployment (`ARTEX_SANDBOX=required`).
+
+```mermaid
+flowchart TB
+  OP["Operator browser"]
+  LLM["LLM provider"]
+  TGT["Authorized targets"]
+
+  subgraph HOST["Docker host"]
+    subgraph TRUSTED["Trusted: holds keys and data"]
+      subgraph PANEL["Panel container: artex"]
+        API["HTTP API, web UI, SSE<br/>:8787"]
+        ENG["Manager and Engine<br/>planner loop, N worker loops"]
+        AG["Agents on the Norma SDK<br/>goals, planner, worker, main agent"]
+        GD["Guard and interceptor<br/>rules, target gate, approvals"]
+        REC["Recording proxy<br/>:8788"]
+      end
+      PG[("PostgreSQL<br/>asset and exploration graphs")]
+    end
+    subgraph PRIV["Privileged: holds the Docker socket"]
+      RUN["artex-runner<br/>:8789, token required"]
+    end
+    subgraph TASK["Untrusted: one set per task"]
+      WK["Worker container<br/>Bash, Python, scanners<br/>uid 10001, Landlock"]
+      EGR["Egress proxy<br/>scope allowlist, never-list, audit log"]
+    end
+  end
+
+  OP -->|"localhost only by default"| API
+  API --> ENG --> AG
+  AG -->|"prompts and tool results"| LLM
+  AG -->|"every tool call"| GD
+  GD -->|"graph tools"| PG
+  GD -->|"commands"| RUN
+  GD -->|"RawHTTP, WebFetch and other panel tools"| EGR
+  RUN -->|"creates and execs"| WK
+  RUN -->|"creates"| EGR
+  WK -->|"only route out"| EGR
+  EGR <-->|"command HTTP(S), when capture is on"| REC
+  EGR -->|"allowed connections"| TGT
+
+  classDef ext fill:#e5e7eb,stroke:#374151,color:#111827
+  classDef trusted fill:#dbeafe,stroke:#1d4ed8,color:#111827
+  classDef priv fill:#fef3c7,stroke:#b45309,color:#111827
+  classDef untrusted fill:#fee2e2,stroke:#b91c1c,color:#111827
+  class OP,LLM,TGT ext
+  class API,ENG,AG,GD,REC,PG trusted
+  class RUN priv
+  class WK,EGR untrusted
+  style HOST fill:#ffffff,stroke:#6b7280,color:#111827
+  style TRUSTED fill:#f8fafc,stroke:#1d4ed8,color:#111827
+  style PANEL fill:#ffffff,stroke:#1d4ed8,color:#111827
+  style PRIV fill:#fffbeb,stroke:#b45309,color:#111827
+  style TASK fill:#fef2f2,stroke:#b91c1c,color:#111827
+```
+
+Five kinds of Docker network keep these apart:
+
+| Network | Joins |
+| --- | --- |
+| default | Panel and PostgreSQL |
+| `runner-net` (internal) | Panel and runner |
+| `capture-net` (internal) | Panel and the egress proxies |
+| `artex-task-<id>` (internal, one per task) | One worker and its egress proxy |
+| `egress-net` | The egress proxies, to reach the targets |
+
+With `ARTEX_SANDBOX=off` there is no runner, worker or egress proxy: agent commands run as
+child processes of the panel, on the panel's network. On Linux, a panel started as root runs
+them as an unprivileged user. See [SANDBOX.md](SANDBOX.md#components) for each component's
+settings and limits, and [Trust boundaries](#5-trust-boundaries) for what each one protects.
 
 ## 1. The two graphs
 
@@ -108,23 +183,57 @@ Repeat the prebuild and validity check before restarting.
 | `config` | Resolve config file + env | `Path`, `Load`, `PostgresDSN`, `SkillDir`, `KeyDir`, `Redact`. Env wins over file |
 | `db` | All persistence | `DB`, `Manager`-independent stores; AES-256-GCM secret columns in `secrets.go` |
 | `agent` | LLM roles and tools | `goals`, `planner`, `worker`, `mainagent`, `retester`; `ToolSet` in `tools.go`; tool catalog in `toolcatalog.go` |
-| `server` | HTTP API + orchestration | `net/http` mux (~270 routes), `Manager`, `Engine`, JWT auth, SSE broadcaster |
+| `server` | HTTP API + orchestration | `net/http` mux (~350 routes), `Manager`, `Engine`, JWT auth, SSE broadcaster |
 | `traffic` | Recording proxy | MITM proxy built on `go-mitmproxy`, replay, rewrite rules, body archive |
 | `evidence` | Evidence store | Persisted request/response snapshots used by findings |
+| `archivestore` | Cold task archives | S3-compatible storage |
 | `intercept` | Approval gate | Judge, argv grammar, target gate, pins, risk scoring (a `PreToolUse` hook) |
 | `guard` | Hook wiring | Binds `intercept` decisions into Norma's hook registry; `NewTargetOnly` for planner/mainagent |
+| `sandbox` | Task isolation | Runner API and client, Docker and Kubernetes backends, egress policy and proxy; see [SANDBOX.md](SANDBOX.md) |
+| `landlock` | Filesystem policy | Kernel allowlist applied to each worker command by `cmd/artex-exec-wrap`; see [LANDLOCK.md](LANDLOCK.md) |
 | `egress` | Noise governor | Per-host token bucket, jitter, concurrency caps, 429/503 backoff; default profile is strict passthrough |
+| `wire` | Raw HTTP | HTTP/1.1 and HTTP/2 without a normalizing client, for `RawHTTP` and `RaceHTTP` |
+| `enrich` | Asset enrichment | DNS and HTTP details added to assets without a model |
+| `oob` | Out-of-band callbacks | Opt-in, scoped to a task |
 | `llmpool` / `llmrec` | Provider pool / recorder | Rotation, health, usage + raw wire capture |
+| `llmpolicy` | Provider defaults | Resolves endpoint-specific defaults without making requests |
+| `telemetry` | OpenTelemetry export | Off unless an OTLP endpoint is configured |
 | `mcphttp` | MCP client | HTTP/SSE transport for configured MCP servers |
 | `cloudgraph` | Cloud and cluster exports | Reads snapshots of AWS, Google Cloud, Azure and Kubernetes offline and computes the ways to administrator rights; see [Cloud and Kubernetes exports](cloud-graph.md) |
 | `notify` | Outbound notifications | Email, webhook, Telegram, Slack, Microsoft Teams, Feishu, DingTalk, WeCom with masking and SSRF guards |
+| `chatbridge` | Inbound chat apps | Commands and approvals from a chat app |
 | `report` | Deliverables | Markdown, CSV and JSON rendering of findings |
 | `adgraph` | Directory exports | Reads collector files offline and computes the ways to tier zero; see [Directory exports](ad-graph.md) |
+| `codegraph` / `sourceintel` | Source analysis | Function and call index; offline extraction from web sources |
+| `binaryintel` / `android` / `ghidra` | Program analysis | ELF, PE and Mach-O metadata; APK static facts; client of the optional Ghidra sidecar |
+| `openapi` / `knowledge` / `cvss` | Reference data | API descriptions, embedded security taxonomy, CVSS v3.1 scoring |
+| `jepa` / `jepa_service` | Optional world model | Go client and Python scoring service |
 | `sidequestion` | Operator Q&A | Asks a human mid-run and suspends intent until answered |
 | `skills/` | Skill definitions | One `SKILL.md` per subdirectory, loaded from `SkillDir()` |
+| `extension/` | Browser extension | Sends captured requests of a tab to the panel |
+| `egress-guard/` / `hardening/` | Opt-in host add-ons | Linux firewall allowlist; approval rules for third-party code |
 
 The frontend lives in `web/` (Next.js 16, React 19) and is embedded into the Go
 binary via `server/webui_embed.go` when built with `-tags embedui`.
+
+### Norma, the agent runtime
+
+The agent loop is not in this repository. It comes from Norma, a Go SDK that runs the cycle
+of model call, tool calls and results. The code imports `github.com/Autumn-27/norma`, and a
+`replace` line in `go.mod` points that path at the maintained fork, `github.com/BaaRai/Norma`.
+Review the fork, at the version on that line, when auditing a build.
+
+| Norma package | Used for |
+| --- | --- |
+| `agentcore`, `harness` | Sessions, the query loop, budgets, wrap-up and the untrusted-output frame |
+| `llm` | Provider adapters and message types |
+| `tool` | Tool interface, built-in tools, deferred tools |
+| `hook`, `permission` | The `PreToolUse` and `PostToolUse` points `guard` attaches to; permission types |
+| `mcp`, `skill` | Stdio MCP client and skill loading |
+| `compaction`, `noa`, `noaadapter` | Context compression; `noa` is an opt-in alternative |
+| `transcript` | Conversation files that let a paused intent resume |
+
+ARTEX replaces several of Norma's defaults; see [Norma defaults ARTEX changes](#norma-defaults-artex-changes).
 
 ## 3. End-to-end flow: goal → finding with evidence
 
@@ -140,8 +249,12 @@ binary via `server/webui_embed.go` when built with `-tags embedui`.
    exploration node, so it is auditable like any other activity.
 5. **Execution.** `Worker.Execute` (`agent/worker.go`) claims an intent, runs tools with
    the guard hooks attached and writes observed facts back to the exploration graph.
-6. **Tools and traffic.** Shell and HTTP/WebFetch calls go through the recording proxy
-   and the egress governor. Platform-owned HTTP clients use `intercept.PinnedDialer`
+6. **Tools and traffic.** In sandbox mode the task's egress proxy opens the target
+   connections of commands and of panel tools such as `RawHTTP` and `WebFetch`. With
+   capture on, the HTTP(S) traffic of commands passes through the recording proxy and back
+   before it leaves; the panel tools use a raw tunnel that skips the recording proxy.
+   Without the sandbox, shell and HTTP/WebFetch calls go through the recording proxy and
+   the egress governor. Platform-owned HTTP clients use `intercept.PinnedDialer`
    and `intercept.RedirectCheck`, so a redirect or a direct retry is re-checked at
    dial time. When a call's traffic goes through a proxy, the gate checks its pins by
    name only: the proxy makes the outbound connection, so no IP binding can be claimed.
@@ -153,6 +266,37 @@ binary via `server/webui_embed.go` when built with `-tags embedui`.
    linked to captured traffic (`traffic/evidence.go`, `db/finding_traffic.go`).
 8. **Completion.** `prove_goal` marks a goal met; the last met goal completes the task.
    `goal_met` is deliberately unbound by default because it bypasses per-goal proof.
+
+### One tool call, end to end
+
+Steps 5 and 6 above, for a command in sandbox mode:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant M as LLM provider
+  participant N as Norma loop
+  participant G as Guard
+  participant H as Operator
+  participant R as Runner
+  participant W as Worker container
+  M->>N: tool call, for example Bash
+  N->>G: PreToolUse hook
+  G->>G: rules, target gate, judge
+  opt a rule or the gate asks
+    G->>H: approval request (Turbo may answer instead)
+    H-->>G: allow or deny
+  end
+  alt blocked
+    G-->>N: reason, nothing runs
+  else allowed
+    N->>R: exec request with the task scope
+    R->>W: command under artex-exec-wrap and Landlock
+    W-->>R: output and exit code
+    R-->>N: result
+  end
+  N->>M: result framed as untrusted data
+```
 
 ### Attack chains the planner is offered
 
@@ -212,6 +356,33 @@ keep their receipts after the raw capture is gone.
 | URL → network | Target gate + `PinnedDialer` + `RedirectCheck`: scope decisions are re-made against a fresh DNS lookup at dial time, and a client that dials the target itself connects only to the addresses it compared; traffic that goes through a proxy is checked by name only |
 | Secrets → disk/log | `db/secrets.go` seals API keys, proxy credentials, MCP env, task credentials and captured auth headers with AES-256-GCM, nonce per value, AAD `table.column`. JWT keys live in `KeyDir()`, never in the browsable data dir. The boot snapshot logs only `config.Redact(dsn)` |
 | Approval → audit | Every decision records the approver, source and decision. For decisions made in the panel or through the API, the approver is the user name of the request's principal (`requestPrincipal` in `server/principal.go`). The chat bridge records the chat app and the user's id in it. Turbo decisions record `turbo` as the deciding actor and no approver; history is queryable through `/api/intercept/history` and `/api/intercept/history/{id}` (with `/execution` for the audit detail). `/api/tasks/{id}/intercept-rules` manages rules, not history |
+
+### What a compromised component gives
+
+| Component | What an attacker would get |
+| --- | --- |
+| **Panel** (`cmd/artex`, `server`) | Everything ARTEX knows: provider keys, findings, traffic, the signing key |
+| **PostgreSQL** (`db`) | The same data; secret columns stay encrypted without `secret.key` |
+| **Runner** (`cmd/artex-runner`) | The Docker host: access to the engine socket is equivalent to root there |
+| **Worker** (`Dockerfile.worker`) | One task's workspace, and the targets in its scope |
+| **Egress proxy** (`cmd/artex-egress-proxy`) | That task's network policy |
+
+### Norma defaults ARTEX changes
+
+The untrusted-output boundary above is off by default in Norma and on in ARTEX. The safety of
+ARTEX also depends on these changes:
+
+- **Approvals are ARTEX's.** The agents that use tools run in `permission.ModeBypass`, so
+  Norma never prompts. Only its hard denials remain. `guard` decides everything else.
+- **One constructor.** `newSession` (`agent/session.go`) builds every agent session with
+  tools. It removes the background-task tools, `Monitor` included, when the sandbox is
+  required, because they start commands in the panel. It also turns a nil tool list into an
+  empty one, because Norma would otherwise add its unconfined defaults.
+- **File tools are replaced.** `defaultTools` (`agent/filetools.go`) keeps the names and
+  schemas but opens paths through an `os.Root` on the run's directory. `Bash` is wrapped to
+  run in the worker.
+- **No runtime install.** Norma's `Grep` can install ripgrep through npm.
+  `server/datadir_private.go` disables that.
 
 ## 6. Decisions
 

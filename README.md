@@ -1291,10 +1291,11 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 
 ARTEX is an **LLM multi-agent-driven autonomous penetration testing system**: a Go monolithic
 backend (with the Next.js UI embedded) + PostgreSQL. Agent capabilities come from the
-[`norma`](https://github.com/Autumn-27/norma) SDK (`agentcore` / `tool` / `permission` / `harness` /
-`memory` / `transcript`). At its core is the **dual-graph architecture**, plus two autonomy
-mechanisms: **process-level information exchange between workers** and the **planner's multi-round
-shared todolist**.
+[`norma`](https://github.com/BaaRai/Norma) SDK (`agentcore` / `harness` / `tool` / `permission` /
+`hook` / `transcript`), a maintained fork of the original. By default, agent commands run in
+[disposable containers](#container-sandbox-artex_sandboxrequired-default), one set per task. At its
+core is the **dual-graph architecture**, plus two autonomy mechanisms: **process-level information
+exchange between workers** and the **planner's multi-round shared todolist**.
 
 ```mermaid
 flowchart TB
@@ -1322,6 +1323,12 @@ flowchart TB
     ENR["enrich  DNS / HTTP async enrichment"]
     EXT["MCP · skills · memory · report"]
   end
+  subgraph SBX["Task sandbox (default)"]
+    RUN["artex-runner  holds the Docker socket"]
+    BOX["worker container  Bash / Python / scanners"]
+    EGR["egress proxy  task scope allowlist"]
+  end
+  TGT["Authorized targets"]
 
   UI -->|HTTP| API
   API --> MGR --> ENG
@@ -1333,8 +1340,12 @@ flowchart TB
   WK --> DB
   MA --> DB
   GO --> DB
-  WK -->|"Bash / HTTP fully traced"| PROXY
   WK --> GUARD
+  GUARD -->|"commands"| RUN
+  GUARD -->|"HTTP tools"| EGR
+  RUN --> BOX --> EGR
+  EGR <-->|"command HTTP(S), capture on"| PROXY
+  EGR --> TGT
   WK --> ENR
   PL -.-> EXT
   WK -.-> EXT
@@ -1349,8 +1360,9 @@ flowchart TB
 | **agent** | goals / planner / worker / mainagent; `ToolSet` exposes the dual graphs as LLM tools |
 | **db** | PostgreSQL persistence (pgx); embedded schema and migrations applied at startup |
 | **Supporting** | Recording MITM proxy, approval gate, async enrichment, MCP/skills/memory/report |
+| **Task sandbox** | `artex-runner` starts one worker container and one egress proxy per task; the proxy is the worker's only way out. With `ARTEX_SANDBOX=off`, commands run in the panel's environment instead |
 
-For the code-level map (execution flow, trust boundaries, decisions) see
+For the deployed containers and the code-level map (execution flow, trust boundaries, decisions) see
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); for startup, configuration precedence,
 backup and key rotation see [docs/OPS.md](docs/OPS.md).
 
