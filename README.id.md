@@ -1165,9 +1165,11 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 
 ARTEX adalah **sistem uji penetrasi otonom multi-agent yang digerakkan LLM**: backend monolitik
 Go (dengan UI Next.js tertanam) + PostgreSQL. Kemampuan agent berasal dari SDK
-[`norma`](https://github.com/Autumn-27/norma) (`agentcore` / `tool` / `permission` / `harness` /
-`memory` / `transcript`). Intinya adalah **arsitektur dua graf**, plus dua mekanisme otonomi:
-**pertukaran informasi antar worker di tingkat proses** dan **todolist bersama multi-putaran milik planner**.
+[`norma`](https://github.com/BaaRai/Norma) (`agentcore` / `harness` / `tool` / `permission` /
+`hook` / `transcript`), fork terpelihara dari proyek aslinya. Secara default, perintah agent berjalan di
+[container sekali pakai](#sandbox-container-artex_sandboxrequired-default), satu set per tugas. Intinya
+adalah **arsitektur dua graf**, plus dua mekanisme otonomi: **pertukaran informasi antar worker di
+tingkat proses** dan **todolist bersama multi-putaran milik planner**.
 
 ```mermaid
 flowchart TB
@@ -1195,6 +1197,12 @@ flowchart TB
     ENR["enrich  DNS / HTTP async enrichment"]
     EXT["MCP · skills · memory · report"]
   end
+  subgraph SBX["Task sandbox (default)"]
+    RUN["artex-runner  holds the Docker socket"]
+    BOX["worker container  Bash / Python / scanners"]
+    EGR["egress proxy  task scope allowlist"]
+  end
+  TGT["Authorized targets"]
 
   UI -->|HTTP| API
   API --> MGR --> ENG
@@ -1206,8 +1214,12 @@ flowchart TB
   WK --> DB
   MA --> DB
   GO --> DB
-  WK -->|"Bash / HTTP fully traced"| PROXY
   WK --> GUARD
+  GUARD -->|"commands"| RUN
+  GUARD -->|"HTTP tools"| EGR
+  RUN --> BOX --> EGR
+  EGR <-->|"command HTTP(S), capture on"| PROXY
+  EGR --> TGT
   WK --> ENR
   PL -.-> EXT
   WK -.-> EXT
@@ -1222,8 +1234,9 @@ flowchart TB
 | **agent** | goals / planner / worker / mainagent; `ToolSet` mengekspos dua graf sebagai tool LLM |
 | **db** | Persistensi PostgreSQL (pgx); skema tertanam dan migrasi diterapkan saat startup |
 | **Supporting** | Proxy MITM perekam, gerbang persetujuan, pengayaan async, MCP/skill/memori/laporan |
+| **Sandbox tugas** | `artex-runner` menjalankan satu container worker dan satu proxy egress per tugas; proxy itu satu-satunya jalan keluar worker. Dengan `ARTEX_SANDBOX=off`, perintah berjalan di lingkungan panel |
 
-Untuk peta tingkat kode (alur eksekusi, trust boundary, keputusan) lihat
+Untuk container yang di-deploy dan peta tingkat kode (alur eksekusi, trust boundary, keputusan) lihat
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); untuk startup, prioritas konfigurasi,
 backup dan rotasi key lihat [docs/OPS.md](docs/OPS.md).
 

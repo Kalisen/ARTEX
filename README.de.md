@@ -1226,10 +1226,11 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 
 ARTEX ist ein **LLM-Multi-Agent-gesteuertes autonomes Penetrationstestsystem**: ein monolithisches Go-
 Backend (mit eingebetteter Next.js-UI) + PostgreSQL. Agenten-Fähigkeiten kommen aus dem
-[`norma`](https://github.com/Autumn-27/norma)-SDK (`agentcore` / `tool` / `permission` / `harness` /
-`memory` / `transcript`). Im Kern stehen die **duale Graph-Architektur** sowie zwei Autonomie-
-mechanismen: **Informationsaustausch auf Prozessebene zwischen Workern** und die **über mehrere Runden geteilte Todoliste des
-Planners**.
+[`norma`](https://github.com/BaaRai/Norma)-SDK (`agentcore` / `harness` / `tool` / `permission` /
+`hook` / `transcript`), einem gepflegten Fork des Originals. Agentenbefehle laufen standardmäßig in
+[Wegwerf-Containern](#container-sandbox-artex_sandboxrequired-als-standard), einem Satz pro Aufgabe. Im
+Kern stehen die **duale Graph-Architektur** sowie zwei Autonomiemechanismen: **Informationsaustausch auf
+Prozessebene zwischen Workern** und die **über mehrere Runden geteilte Todoliste des Planners**.
 
 ```mermaid
 flowchart TB
@@ -1257,6 +1258,12 @@ flowchart TB
     ENR["enrich  DNS / HTTP async enrichment"]
     EXT["MCP · skills · memory · report"]
   end
+  subgraph SBX["Task sandbox (default)"]
+    RUN["artex-runner  holds the Docker socket"]
+    BOX["worker container  Bash / Python / scanners"]
+    EGR["egress proxy  task scope allowlist"]
+  end
+  TGT["Authorized targets"]
 
   UI -->|HTTP| API
   API --> MGR --> ENG
@@ -1268,8 +1275,12 @@ flowchart TB
   WK --> DB
   MA --> DB
   GO --> DB
-  WK -->|"Bash / HTTP fully traced"| PROXY
   WK --> GUARD
+  GUARD -->|"commands"| RUN
+  GUARD -->|"HTTP tools"| EGR
+  RUN --> BOX --> EGR
+  EGR <-->|"command HTTP(S), capture on"| PROXY
+  EGR --> TGT
   WK --> ENR
   PL -.-> EXT
   WK -.-> EXT
@@ -1284,8 +1295,9 @@ flowchart TB
 | **agent** | goals / planner / worker / mainagent; `ToolSet` stellt die dualen Graphen als LLM-Tools bereit |
 | **db** | PostgreSQL-Persistenz (pgx); eingebettetes Schema und Migrationen, die beim Start angewendet werden |
 | **Supporting** | Aufzeichnender MITM-Proxy, Freigabe-Gate, asynchrones Enrichment, MCP/Skills/Gedächtnis/Bericht |
+| **Aufgaben-Sandbox** | `artex-runner` startet pro Aufgabe einen Worker-Container und einen Egress-Proxy; der Proxy ist der einzige Weg des Workers nach außen. Mit `ARTEX_SANDBOX=off` laufen Befehle stattdessen in der Umgebung des Panels |
 
-Für die Code-Landkarte (Ausführungsfluss, Vertrauensgrenzen, Entscheidungen) siehe
+Für die bereitgestellten Container und die Code-Landkarte (Ausführungsfluss, Vertrauensgrenzen, Entscheidungen) siehe
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); für Start, Konfigurationsrangfolge,
 Backup und Schlüsselrotation siehe [docs/OPS.md](docs/OPS.md).
 

@@ -845,7 +845,7 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 
 ## 系统架构
 
-ARTEX 是**由大语言模型驱动的多智能体自主渗透测试系统**，由内嵌 Next.js 界面的 Go 单体后端和 PostgreSQL 组成。智能体能力来自 [`norma`](https://github.com/Autumn-27/norma) SDK（`agentcore`、`tool`、`permission`、`harness`、`memory`、`transcript`）。系统以**双图谱架构**为核心，通过**执行器之间的进程级信息交换**和**规划器跨轮次共享的待办清单**自主推进任务。
+ARTEX 是**由大语言模型驱动的多智能体自主渗透测试系统**，由内嵌 Next.js 界面的 Go 单体后端和 PostgreSQL 组成。智能体能力来自 [`norma`](https://github.com/BaaRai/Norma) SDK（`agentcore`、`harness`、`tool`、`permission`、`hook`、`transcript`），它是原项目的一个持续维护的分支。智能体命令默认在[一次性容器](#容器沙箱默认-artex_sandboxrequired)中执行，每个任务使用一组独立的容器。系统以**双图谱架构**为核心，通过**执行器之间的进程级信息交换**和**规划器跨轮次共享的待办清单**自主推进任务。
 
 ```mermaid
 flowchart TB
@@ -873,6 +873,12 @@ flowchart TB
     ENR["enrich  异步补充 DNS 和 HTTP 信息"]
     EXT["MCP · 技能 · 记忆 · 报告"]
   end
+  subgraph SBX["任务沙箱（默认）"]
+    RUN["artex-runner  持有 Docker 套接字"]
+    BOX["执行器容器  Bash / Python / 扫描器"]
+    EGR["出站代理  任务范围白名单"]
+  end
+  TGT["已授权目标"]
 
   UI -->|HTTP| API
   API --> MGR --> ENG
@@ -884,8 +890,12 @@ flowchart TB
   WK --> DB
   MA --> DB
   GO --> DB
-  WK -->|"完整记录 Bash 和 HTTP 调用"| PROXY
   WK --> GUARD
+  GUARD -->|"命令"| RUN
+  GUARD -->|"HTTP 工具"| EGR
+  RUN --> BOX --> EGR
+  EGR <-->|"命令的 HTTP(S) 流量（开启录制时）"| PROXY
+  EGR --> TGT
   WK --> ENR
   PL -.-> EXT
   WK -.-> EXT
@@ -900,8 +910,9 @@ flowchart TB
 | **agent** | 包括 goals、planner、worker 和 mainagent，通过 `ToolSet` 将双图谱操作提供给 LLM 作为工具 |
 | **db** | 通过 pgx 将数据持久化到 PostgreSQL，启动时应用内嵌的数据库结构和迁移 |
 | **辅助子系统** | MITM 录制代理、审批机制、异步信息补充、MCP、技能、记忆和报告 |
+| **任务沙箱** | `artex-runner` 为每个任务启动一个执行器容器和一个出站代理，该代理是执行器唯一的出站通道。设置 `ARTEX_SANDBOX=off` 时，命令改为在面板环境中执行 |
 
-代码层面的执行流程、信任边界和设计决策见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。启动流程、配置优先级、备份和密钥轮换见 [`docs/OPS.md`](docs/OPS.md)。
+部署的容器以及代码层面的执行流程、信任边界和设计决策见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。启动流程、配置优先级、备份和密钥轮换见 [`docs/OPS.md`](docs/OPS.md)。
 
 ---
 
